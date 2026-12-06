@@ -72,6 +72,16 @@ PROBE_DEADLINE = 40         # seconds a look at a link may take in all
 INVISIBLE = frozenset([0x061C, 0x200E, 0x200F, 0x2028, 0x2029, 0xFEFF]
                       + list(range(0x202A, 0x202F)) + list(range(0x2066, 0x206A)))
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+# Filesystems whose files can't have holes: a write far into a file makes the
+# driver fill everything before it with zeros first. On these a download is
+# written front to back. ("fuseblk" is ntfs-3g.)
+NO_HOLES = frozenset(["ntfs", "ntfs3", "fuseblk", "vfat", "msdos", "exfat", "hfsplus"])
+SPACE_MARGIN = 256 << 20    # left free on a drive besides what a download needs
+# aria2's error codes for trouble with the disk, said plainly. The cause
+# (the system's own words) is only in aria2's log.
+DISK_ERRORS = {"9": "Not enough space on the drive", "15": "Couldn't open the file",
+               "16": "Couldn't create the file", "17": "Couldn't write to the drive",
+               "18": "Couldn't create the folder"}
 
 log = logging.getLogger(APP)
 
@@ -589,6 +599,68 @@ def probe_sync(url, referer="", cookies="", user_agent="", proxy="", timeout=12,
             "finalUrl": final_seen if final_seen != url else ""}
 
 
+def fs_type(path, mountinfo=None):
+    """The filesystem type of the mount holding path, from /proc/self/mountinfo."""
+    path = os.path.realpath(path)
+    if mountinfo is None:
+        try:
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+                mountinfo = f.read()
+        except OSError:
+            return ""
+    best, kind = -1, ""
+    for line in mountinfo.splitlines():
+        left, sep, right = line.partition(" - ")
+        fields = left.split()
+        if not sep or len(fields) < 5 or not right.split():
+            continue
+        mount = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4])
+        if path == mount or mount == "/" or path.startswith(mount.rstrip("/") + "/"):
+            if len(mount) >= best:
+                best, kind = len(mount), right.split()[0]
+    return kind
+
+
+def free_bytes(folder):
+    """Space this user may still fill in folder (or the nearest folder above it)."""
+    while folder and not os.path.isdir(folder):
+        up = os.path.dirname(folder)
+        if up == folder:
+            break
+        folder = up
+    st = os.statvfs(folder or "/")
+    return st.f_bavail * st.f_frsize
+
+
+def space_problem(folder, total, done=0):
+    """Why a download of total bytes, done of them already written, can't fit in folder; or ""."""
+    if not total or total <= 0:
+        return ""
+    try:
+        free = free_bytes(folder)
+    except OSError:
+        return ""
+    need = max(0, total - max(0, done or 0))
+    if need + SPACE_MARGIN <= free:
+        return ""
+    return "Not enough space: needs %s, %s free on that drive" % (human_size(need), human_size(free))
+
+
+def explain_error(code, message, path, log_text=""):
+    """aria2's error for a download, in words; for the disk, with the cause from its log."""
+    plain = DISK_ERRORS.get(str(code))
+    if not plain:
+        return (message or "aria2 error %s" % code)[:300]
+    cause = ""
+    for line in reversed((log_text or "").splitlines()):
+        if path and path in line:
+            m = re.search(r"cause: (.+)$", line)
+            if m:
+                cause = m.group(1).strip()
+                break
+    return ("%s: %s" % (plain, cause) if cause else plain)[:300]
+
+
 def inside(path, folder):
     """Whether path names something in folder (or below it), links in the
     folders followed. The folder itself, "." and ".." never count."""
@@ -641,6 +713,16 @@ class Aria2:
         self.secret = ""
         self.version = ""
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def log_tail(self, size=1 << 16):
+        """The end of aria2's log, where it says why a write failed."""
+        try:
+            with open(os.path.join(RUNTIME_DIR, "aria2.log"), "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - size))
+                return f.read().decode("utf-8", "replace")
+        except OSError:
+            return ""
 
     async def start(self, settings):
         sock = socket.socket()
@@ -748,7 +830,7 @@ class Aria2:
 
 FINAL = ("done", "error", "stopped")
 SECRET_FIELDS = ("cookies", "headers", "password")
-RUNTIME_FIELDS = ("speed", "upSpeed", "conns", "eta", "pos", "pausing", "pauseTo")
+RUNTIME_FIELDS = ("speed", "upSpeed", "conns", "eta", "pos", "pausing", "pauseTo", "spaceChecked")
 
 
 class Daemon:
@@ -1045,6 +1127,8 @@ class Daemon:
                 o["out"] = os.path.basename(path)
             elif it.get("name") and (it.get("named") or "." in it["name"]):
                 o["out"] = it["name"]
+        if it["kind"] == "file" and fs_type(it["dir"]) in NO_HOLES:
+            o["stream-piece-selector"] = "inorder"
         conns = as_int(opts.get("connections") or s["connections"], 16)
         o["split"] = str(conns)
         o["max-connection-per-server"] = str(min(16, conns))
@@ -1085,6 +1169,14 @@ class Daemon:
         it["error"] = ""
         if it["kind"] == "video":
             it["status"] = "paused" if paused else "queued"
+            self.wake.set()
+            return
+        problem = space_problem(it["dir"], it.get("total", -1), it.get("done", 0))
+        it["spaceChecked"] = it.get("total", -1) > 0
+        if problem:
+            it["status"], it["error"], it["gid"], it["finished"] = "error", problem, "", now()
+            log.info("%s: not started, %s", it["id"], problem)
+            self.notify_failed(it)
             self.wake.set()
             return
         it["gid"] = new_gid()
@@ -1162,6 +1254,7 @@ class Daemon:
                 old = it["gid"]
                 it["gid"] = st["followedBy"][0]
                 it["status"] = "queued"
+                it["spaceChecked"] = False      # the real size is known only now
                 try:
                     await self.aria2.call("aria2.removeDownloadResult", old)
                 except RpcError:
@@ -1170,6 +1263,20 @@ class Daemon:
                 continue
             total = as_int(st.get("totalLength"), 0)
             it["total"] = total if total > 0 else it.get("total", -1)
+            if total > 0 and not it.get("spaceChecked") and st.get("status") in ("active", "waiting"):
+                it["spaceChecked"] = True
+                problem = space_problem(it["dir"], total, as_int(st.get("completedLength"), 0))
+                if problem:
+                    try:
+                        await self.aria2.call("aria2.forceRemove", it["gid"])
+                    except RpcError:
+                        pass
+                    it["status"], it["error"], it["finished"] = "error", problem, now()
+                    log.info("%s: stopped, %s", it["id"], problem)
+                    await self.forget_gid(it)
+                    self.notify_failed(it)
+                    changed = True
+                    continue
             # aria2 keeps reporting the last speed of a paused or waiting
             # download; only a running one moves bytes. And a download re-added
             # after a restart reads 0 bytes until it starts again and loads its
@@ -1219,7 +1326,8 @@ class Daemon:
                     await self.learn_path(it)
                 it["status"] = "error"
                 code = st.get("errorCode", "")
-                it["error"] = (st.get("errorMessage") or "aria2 error %s" % code)[:300]
+                it["error"] = explain_error(code, st.get("errorMessage"), self.target_path(it),
+                                            self.aria2.log_tail() if code in DISK_ERRORS else "")
                 it["finished"] = now()
                 await self.forget_gid(it)
                 self.notify_failed(it)

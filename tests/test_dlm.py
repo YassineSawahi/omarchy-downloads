@@ -83,6 +83,33 @@ class Server(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if path.startswith("/huge"):
+            # Far bigger than the drive (4 TB; aria2 keeps a bit per megabyte,
+            # so a petabyte would cost it gigabytes of memory): a little is sent, slowly.
+            size = 1 << 42
+            start, end, status = 0, size - 1, 200
+            rng = self.headers.get("Range", "")
+            if rng.startswith("bytes="):
+                a, _, b = rng[6:].partition("-")
+                start = int(a or 0)
+                end = min(int(b), size - 1) if b else size - 1
+                status = 206
+            self.send_response(status)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("Accept-Ranges", "bytes")
+            if status == 206:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+            self.end_headers()
+            if not head_only:
+                try:
+                    for _ in range(40):
+                        self.wfile.write(b"\0" * 32768)
+                        time.sleep(0.05)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                self.close_connection = True
+            return
         body, ctype, extra, ranged = self.route()
         if body is None:
             self.send_response(404)
@@ -224,6 +251,46 @@ class Helpers(unittest.TestCase):
         self.assertEqual(dlm.json_text('"two\\nlines"'), "two\nlines")
         self.assertEqual(dlm.json_text("NA"), "")
         self.assertEqual(dlm.json_text("123"), "")
+
+    def test_filesystem_of_a_folder(self):
+        info = "\n".join([
+            "22 1 0:21 / / rw,relatime shared:1 - btrfs /dev/mapper/root rw",
+            "40 22 259:3 / /mnt/windows rw,relatime - ntfs3 /dev/nvme0n1p3 rw,uid=1000",
+            "41 22 0:50 / /media/my\\040stick rw - exfat /dev/sdb1 rw",
+        ])
+        self.assertEqual(dlm.fs_type("/mnt/windows/Games/x.iso", info), "ntfs3")
+        self.assertEqual(dlm.fs_type("/mnt/windowsX/y", info), "btrfs")
+        self.assertEqual(dlm.fs_type("/media/my stick/a", info), "exfat")
+        self.assertEqual(dlm.fs_type("/proc/self"), "proc")
+
+    def test_written_in_order_where_files_cant_have_holes(self):
+        fake = types.SimpleNamespace(settings=dict(dlm.DEFAULT_SETTINGS), target_path=dlm.Daemon.target_path)
+        it = {"id": "a", "gid": "1", "kind": "file", "dir": "/mnt/windows", "name": "big.7z", "opts": {}}
+        real = dlm.fs_type
+        try:
+            dlm.fs_type = lambda path, mountinfo=None: "ntfs3"
+            self.assertEqual(dlm.Daemon.aria2_options(fake, it).get("stream-piece-selector"), "inorder")
+            dlm.fs_type = lambda path, mountinfo=None: "btrfs"
+            self.assertNotIn("stream-piece-selector", dlm.Daemon.aria2_options(fake, it))
+        finally:
+            dlm.fs_type = real
+
+    def test_space_check(self):
+        self.assertEqual(dlm.space_problem(ROOT, 1024), "")
+        self.assertEqual(dlm.space_problem(ROOT, -1), "")
+        self.assertEqual(dlm.space_problem(os.path.join(ROOT, "not", "made", "yet"), 1024), "")
+        msg = dlm.space_problem(ROOT, 1 << 55)
+        self.assertTrue(msg.startswith("Not enough space: needs "), msg)
+
+    def test_disk_errors_say_why(self):
+        log = ("2026-12-06 19:24:22 [ERROR] [WrDiskCacheEntry.cc:83] Error when trying to flush write cache\n"
+               "Exception: [AbstractDiskWriter.cc:459] errNum=22 errorCode=17 Failed to write into the file "
+               "/mnt/windows/big.7z, cause: Invalid argument\n")
+        self.assertEqual(dlm.explain_error("17", "Write disk cache flush failure index=148379",
+                                           "/mnt/windows/big.7z", log),
+                         "Couldn't write to the drive: Invalid argument")
+        self.assertEqual(dlm.explain_error("17", "x", "/somewhere/else", log), "Couldn't write to the drive")
+        self.assertEqual(dlm.explain_error("3", "Resource not found", "/x", log), "Resource not found")
 
     def test_batch(self):
         self.assertEqual(dlm.expand_batch("http://h/f[1-3].jpg"),
@@ -566,6 +633,16 @@ class Daemon(unittest.TestCase):
         for t in threads:
             t.join(10)
         self.assertEqual(len(replies), dlm.MAX_PENDING)
+
+    def test_too_big_for_the_drive_is_refused(self):
+        # Looked at first, so the size is known before aria2 starts.
+        iid, = self.add(self.base + "/huge.bin")
+        it = self.wait(iid, lambda i: i["status"] == "error", timeout=20)
+        self.assertTrue(it["error"].startswith("Not enough space"), it["error"])
+        # Named, so not looked at: aria2 learns the size and is stopped.
+        iid, = self.add(self.base + "/huge2.bin", name="huge2.bin")
+        it = self.wait(iid, lambda i: i["status"] == "error", timeout=30)
+        self.assertTrue(it["error"].startswith("Not enough space"), it["error"])
 
     def test_settings_reach_aria2(self):
         self.call(cmd="settings", patch={"speedLimit": 1048576, "maxActive": 2})

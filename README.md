@@ -22,6 +22,12 @@ extension that hands downloads over to it.
   and let you change the speed limit or connections, move it in the queue, swap
   an expired link for a fresh one without losing what's downloaded, retry,
   download again, or remove it with or without its files.
+- **Room on the drive** is checked before a download starts, and again once
+  the server says how big it is: one that can't fit stops at once and says how
+  much it needs and how much is free. On Windows-format drives (NTFS, exFAT,
+  FAT) files are written front to back, because those drives fill any gap in
+  a file with zeros first. When the drive refuses a write, the list says so in
+  words, with the system's reason.
 - **Settings**: download folder and per-category folders, downloads at once,
   connections, retries, speed and upload limits, torrent seeding, a schedule
   that starts the queue (and can pause it again), suspend or shut down when
@@ -149,7 +155,7 @@ python3 -B tests/test_dlm.py
 
 They run a real aria2 against a local test server: multi-connection
 downloads, pause and resume, resume after a restart, hostile file names,
-checksums, the browser hand-over, the extension bridge's allowlist, and
+checksums, the free-space check, the browser hand-over, the extension bridge's allowlist, and
 yt-dlp when it's installed.
 
 ## Remove
