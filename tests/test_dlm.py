@@ -281,6 +281,23 @@ class Helpers(unittest.TestCase):
         self.assertEqual(dlm.space_problem(os.path.join(ROOT, "not", "made", "yet"), 1024), "")
         msg = dlm.space_problem(ROOT, 1 << 55)
         self.assertTrue(msg.startswith("Not enough space: needs "), msg)
+        # What a partial file already holds counts as downloaded.
+        self.assertEqual(dlm.space_problem(ROOT, 1 << 55, have=(1 << 55) - 1024), "")
+        self.assertEqual(dlm.space_problem(ROOT, 1 << 55, done=(1 << 55) - 1024), "")
+
+    def test_partial_on_disk(self):
+        path = os.path.join(ROOT, "partial.bin")
+        with open(path, "wb") as f:
+            f.write(b"x" * 65536)
+        try:
+            self.assertEqual(dlm.partial_on_disk(path), 0)      # not ours: no control file
+            open(path + ".aria2", "wb").close()
+            self.assertGreaterEqual(dlm.partial_on_disk(path), 65536)
+            self.assertEqual(dlm.partial_on_disk(""), 0)
+            self.assertEqual(dlm.partial_on_disk(os.path.join(ROOT, "missing.bin")), 0)
+        finally:
+            for p in (path, path + ".aria2"):
+                os.remove(p)
 
     def test_disk_errors_say_why(self):
         log = ("2026-12-06 19:24:22 [ERROR] [WrDiskCacheEntry.cc:83] Error when trying to flush write cache\n"
@@ -641,6 +658,15 @@ class Daemon(unittest.TestCase):
         self.assertTrue(it["error"].startswith("Not enough space"), it["error"])
         # Named, so not looked at: aria2 learns the size and is stopped.
         iid, = self.add(self.base + "/huge2.bin", name="huge2.bin")
+        it = self.wait(iid, lambda i: i["status"] == "error", timeout=30)
+        self.assertTrue(it["error"].startswith("Not enough space"), it["error"])
+        # Added paused, its size known: it stays paused until it is resumed.
+        iid, = self.add(self.base + "/huge3.bin", start="paused")
+        it = self.wait(iid, lambda i: i["status"] == "paused" and i["total"] > 0, timeout=20)
+        time.sleep(1.5)
+        it = self.wait(iid, lambda i: True)
+        self.assertEqual(it["status"], "paused", it["error"])
+        self.call(cmd="resume", ids=[iid])
         it = self.wait(iid, lambda i: i["status"] == "error", timeout=30)
         self.assertTrue(it["error"].startswith("Not enough space"), it["error"])
 

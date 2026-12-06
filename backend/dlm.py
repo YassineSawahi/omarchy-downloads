@@ -30,6 +30,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -632,15 +633,30 @@ def free_bytes(folder):
     return st.f_bavail * st.f_frsize
 
 
-def space_problem(folder, total, done=0):
-    """Why a download of total bytes, done of them already written, can't fit in folder; or ""."""
+def partial_on_disk(path):
+    """Bytes a partial download already holds on the drive: on drives without
+    holes that can be far more than what was downloaded. 0 unless aria2's
+    control file says the file is ours."""
+    try:
+        if path and os.path.exists(path + ".aria2"):
+            st = os.stat(path)
+            if stat.S_ISREG(st.st_mode):
+                return st.st_blocks * 512
+    except OSError:
+        pass
+    return 0
+
+
+def space_problem(folder, total, done=0, have=0):
+    """Why a download of total bytes can't fit in folder, or "". done bytes of it
+    are downloaded and have bytes are already taken on the drive."""
     if not total or total <= 0:
         return ""
     try:
         free = free_bytes(folder)
     except OSError:
         return ""
-    need = max(0, total - max(0, done or 0))
+    need = max(0, total - max(0, done or 0, have or 0))
     if need + SPACE_MARGIN <= free:
         return ""
     return "Not enough space: needs %s, %s free on that drive" % (human_size(need), human_size(free))
@@ -1171,8 +1187,14 @@ class Daemon:
             it["status"] = "paused" if paused else "queued"
             self.wake.set()
             return
-        problem = space_problem(it["dir"], it.get("total", -1), it.get("done", 0))
-        it["spaceChecked"] = it.get("total", -1) > 0
+        if paused:
+            # Checked when it starts: a paused download stays paused, even
+            # if the drive filled up meanwhile.
+            problem, it["spaceChecked"] = "", False
+        else:
+            problem = space_problem(it["dir"], it.get("total", -1), it.get("done", 0),
+                                    partial_on_disk(self.target_path(it)))
+            it["spaceChecked"] = it.get("total", -1) > 0
         if problem:
             it["status"], it["error"], it["gid"], it["finished"] = "error", problem, "", now()
             log.info("%s: not started, %s", it["id"], problem)
@@ -1265,7 +1287,8 @@ class Daemon:
             it["total"] = total if total > 0 else it.get("total", -1)
             if total > 0 and not it.get("spaceChecked") and st.get("status") in ("active", "waiting"):
                 it["spaceChecked"] = True
-                problem = space_problem(it["dir"], total, as_int(st.get("completedLength"), 0))
+                problem = space_problem(it["dir"], total, as_int(st.get("completedLength"), 0),
+                                        partial_on_disk(self.target_path(it)))
                 if problem:
                     try:
                         await self.aria2.call("aria2.forceRemove", it["gid"])
@@ -2420,7 +2443,7 @@ class Daemon:
             print("dlm is already running", file=sys.stderr)
             return 0
         if not self.aria2.binary:
-            print("aria2c is missing: sudo pacman -S aria2", file=sys.stderr)
+            print("aria2c is missing: omarchy pkg add aria2", file=sys.stderr)
             return 1
         self.load_items()
         await self.aria2.start(self.settings)
