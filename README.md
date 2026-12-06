@@ -60,8 +60,8 @@ It adds:
   `xdg-mime default dlm.desktop x-scheme-handler/magnet application/x-bittorrent`
 
 Then load the extension once: open `chrome://extensions`, turn on
-**Developer mode**, press **Load unpacked**, and pick the plugin's `extension`
-folder (`~/.config/omarchy/plugins/io.github.yassinesawahi.downloads/extension`).
+**Developer mode**, press **Load unpacked**, and pick the plugin's `browser/extension`
+folder (`~/.config/omarchy/plugins/io.github.yassinesawahi.downloads/browser/extension`).
 Its ID is fixed by the key in its manifest, `bmjkjblmllcckgojelobhdfnaindjnon`,
 and the engine's bridge only answers that ID.
 

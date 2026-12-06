@@ -838,7 +838,7 @@ class Daemon:
                 "engine": {"aria2": self.aria2.version, "ytdlp": self.ytdlp_version,
                            "ffmpeg": bool(self.ffmpeg), "browserSeen": self.browser_seen,
                            "version": VERSION, "extensionId": extension_id(),
-                           "extensionDir": os.path.join(PLUGIN_DIR, "extension"),
+                           "extensionDir": EXTENSION_DIR,
                            "bridge": bridge_installed()},
                 "categories": CATEGORIES}
 
@@ -2493,7 +2493,10 @@ def native_host():
         stdout.flush()
 
 
-EXTENSION_MANIFEST = os.path.join(PLUGIN_DIR, "extension", "manifest.json")
+# Two folders down: the marketplace takes a manifest.json in the top folder
+# or one below it for a plugin of its own.
+EXTENSION_DIR = os.path.join(PLUGIN_DIR, "browser", "extension")
+EXTENSION_MANIFEST = os.path.join(EXTENSION_DIR, "manifest.json")
 HOST_NAME = "io.github.yassinesawahi.downloads"
 BROWSER_HOST_DIRS = {
     "Google Chrome": "~/.config/google-chrome/NativeMessagingHosts",
@@ -2592,7 +2595,7 @@ def install(quiet=False):
         if ext_id:
             print("\nBrowser extension id: %s" % ext_id)
             print("Load it once: open chrome://extensions, switch on Developer mode,")
-            print("press “Load unpacked” and pick %s" % os.path.join(PLUGIN_DIR, "extension"))
+            print("press “Load unpacked” and pick %s" % EXTENSION_DIR)
     return 0
 
 
