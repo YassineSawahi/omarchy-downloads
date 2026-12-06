@@ -1,0 +1,79 @@
+/* The picker reuses popup.css for colours and controls; this only lays out a
+   full-window list that scrolls between a fixed top and bottom. */
+html, body { height: 100%; }
+
+body {
+  width: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+header { margin-bottom: 0; }
+.heading { display: flex; flex-direction: column; min-width: 0; }
+.heading h1, .heading small {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.heading small { color: var(--muted); }
+
+.filter { display: flex; flex-direction: column; gap: 4px; }
+.filter label { color: var(--muted); }
+.filter input {
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  font: 12px ui-monospace, "JetBrains Mono", monospace;
+}
+.filter input:focus { outline: none; border-color: var(--accent); }
+
+.bar { display: flex; align-items: center; gap: 8px; }
+.bar button { padding: 5px 10px; }
+.count { margin-left: auto; color: var(--muted); }
+
+.list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.list li + li { border-top: 1px solid var(--line); }
+.list label {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 9px;
+  padding: 6px 10px;
+  cursor: pointer;
+}
+.list label:hover { background: #252a35; }
+.list input { grid-row: span 2; align-self: center; accent-color: var(--accent); }
+.list .name, .list .host {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.list .host { color: var(--muted); font-size: 12px; }
+
+.empty { flex: 1; margin: 0; color: var(--muted); text-align: center; }
+
+footer { display: flex; align-items: center; gap: 10px; }
+.error { flex: 1; margin: 0; color: var(--bad); }
+button.primary {
+  flex: none;
+  padding: 8px 16px;
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #0b1220;
+  font-weight: 650;
+  text-align: center;
+}
+button.primary:hover:not(:disabled) { filter: brightness(1.08); }

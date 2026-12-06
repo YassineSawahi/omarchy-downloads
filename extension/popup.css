@@ -1,0 +1,130 @@
+:root {
+  --bg: #15181f;
+  --panel: #1e222b;
+  --line: #2c323e;
+  --text: #e8ebf1;
+  --muted: #9aa3b2;
+  --accent: #4cc2ff;
+  --good: #5ad19a;
+  --bad: #ff7a7a;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  width: 300px;
+  padding: 14px;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+h1 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.status {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--panel);
+  border-left: 3px solid var(--muted);
+}
+.status.ok { border-left-color: var(--good); }
+.status.bad { border-left-color: var(--bad); }
+.status.checking { color: var(--muted); }
+
+code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: #2a303b;
+  font: 12px ui-monospace, "JetBrains Mono", monospace;
+}
+
+/* A label wrapping a visually hidden checkbox, drawn as a switch. */
+.switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 0 12px;
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+}
+.switch-text { display: flex; flex-direction: column; }
+.switch-text small { color: var(--muted); }
+.switch-text small:empty { display: none; }
+
+.switch-row input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+}
+.switch {
+  flex: none;
+  position: relative;
+  width: 34px;
+  height: 20px;
+  border-radius: 10px;
+  background: #3a4150;
+  transition: background 0.15s;
+}
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.15s;
+}
+.switch-row input:checked + .switch { background: var(--accent); }
+.switch-row input:checked + .switch::after { transform: translateX(14px); }
+.switch-row input:focus-visible + .switch { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+button {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button:disabled { opacity: 0.45; cursor: default; }
+
+.result {
+  margin: 10px 0 0;
+  min-height: 1.4em;
+  color: var(--muted);
+}
+.result.ok { color: var(--good); }
+.result.bad { color: var(--bad); }
+
+@media (prefers-reduced-motion: reduce) {
+  .switch, .switch::after { transition: none; }
+}

@@ -1,0 +1,51 @@
+{
+  "manifest_version": 3,
+  "name": "Downloads for Omarchy",
+  "version": "1.0.0",
+  "description": "Hands browser downloads, links and web videos to Downloads (dlm) on the Omarchy desktop.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxeC7auA0FZQIgT/yL1cEXPBMw0lKZ3aGDvkelLneZYO/s0G496hvOYkDnKaYC/WXvHPDPM792tqFz3FSLVVUfM/vZYbwcUxowpeVYBQ9s8oO01VbDfVSZn3QNI2P+AjQoYTbjAlMYuWaSRxVJETwH4lvu9uNCboSxyXkp3JTpalTfw97hrNVmT3CZMisch4K9O7SGZIRNBq8I6pX19frLpG2r+qPepRkhONfE6tvon+AukW5ddQGHHdavIESsokNTldkXIezeNj3FigbVh+iv4jSNH9AvDz6g7bn+ychQp+pXiSIsTHyp0bvB0+qIaEZEXb9sC7K1pbTwEtuenROFwIDAQAB",
+  "minimum_chrome_version": "105",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "Downloads for Omarchy",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "downloads",
+    "contextMenus",
+    "cookies",
+    "nativeMessaging",
+    "storage",
+    "scripting",
+    "tabs"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ]
+}

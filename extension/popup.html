@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Downloads for Omarchy</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="icons/icon-32.png" width="20" height="20" alt="">
+    <h1>Downloads</h1>
+  </header>
+
+  <p id="status" class="status checking" role="status">Checking the connection…</p>
+
+  <label class="switch-row">
+    <span class="switch-text">
+      <span>Catch browser downloads</span>
+      <small id="catch-note"></small>
+    </span>
+    <input type="checkbox" id="catch" role="switch">
+    <span class="switch" aria-hidden="true"></span>
+  </label>
+
+  <div class="actions">
+    <button type="button" id="grab">Grab video from this tab</button>
+    <button type="button" id="links">Download all links…</button>
+  </div>
+
+  <p id="result" class="result" role="status"></p>
+
+  <script src="native.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

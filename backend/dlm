@@ -1,0 +1,4 @@
+#!/bin/sh
+# dlm runs on the system Python: a mise or pyenv python3 earlier on PATH
+# must not decide which interpreter the daemon gets.
+exec /usr/bin/python3 -B "$(dirname "$(readlink -f "$0")")/dlm.py" "$@"

@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.yassinesawahi.downloads",
+  "name": "Downloads",
+  "version": "1.0.0",
+  "author": "Yassine Sawahi",
+  "homepage": "https://github.com/YassineSawahi/omarchy-downloads",
+  "license": "MIT",
+  "description": "A download manager in the bar: many connections per file, pause and resume that survive restarts, a queue and schedule, torrents and magnet links, video from web pages, and a browser extension that hands downloads over",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Downloads",
+    "description": "Download speed in the bar; click for the list, adding links, the schedule and settings",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "schema": []
+  }
+}

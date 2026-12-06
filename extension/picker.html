@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Download all links — Downloads</title>
+  <link rel="stylesheet" href="popup.css">
+  <link rel="stylesheet" href="picker.css">
+</head>
+<body>
+  <header>
+    <img src="icons/icon-32.png" width="20" height="20" alt="">
+    <div class="heading">
+      <h1 id="title">Links on this page</h1>
+      <small id="page"></small>
+    </div>
+  </header>
+
+  <div class="filter">
+    <label for="filter">Only these file types</label>
+    <input id="filter" type="text" spellcheck="false" autocomplete="off" placeholder="zip pdf mp4 (empty shows every link)">
+  </div>
+
+  <div class="bar">
+    <button type="button" id="all">Select all</button>
+    <button type="button" id="none">None</button>
+    <span id="count" class="count"></span>
+  </div>
+
+  <ul id="list" class="list" aria-label="Links"></ul>
+  <p id="empty" class="empty" hidden></p>
+
+  <footer>
+    <p id="error" class="error" role="alert"></p>
+    <button type="button" id="download" class="primary" disabled>Download 0 files</button>
+  </footer>
+
+  <script src="native.js"></script>
+  <script src="picker.js"></script>
+</body>
+</html>
