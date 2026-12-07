@@ -19,6 +19,7 @@ import email.message
 import errno
 import fcntl
 import hashlib
+import http.client
 import itertools
 import json
 import logging
@@ -38,6 +39,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 VERSION = "1.0.0"
 APP = "dlm"
@@ -77,6 +79,8 @@ CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 # driver fill everything before it with zeros first. On these a download is
 # written front to back. ("fuseblk" is ntfs-3g.)
 NO_HOLES = frozenset(["ntfs", "ntfs3", "fuseblk", "vfat", "msdos", "exfat", "hfsplus"])
+PART_SUFFIX = ".dlm-part"   # what our own fetch writes into until a file is whole
+MAX_TRACKED = 10000         # files a download keeps a record of, for removing them
 SPACE_MARGIN = 256 << 20    # left free on a drive besides what a download needs
 # aria2's error codes for trouble with the disk, said plainly. The cause
 # (the system's own words) is only in aria2's log.
@@ -497,10 +501,25 @@ def as_int(value, default=-1):
 PORTABLE_HEADERS = ("user-agent", "accept", "accept-encoding", "referer", "range")
 
 
-def same_site(a, b):
-    """Whether what was given for address a may go along to address b."""
+def same_origin(a, b):
+    """Whether cookies, extra headers and a login given for address a may be
+    sent to address b: the same host and port, and never from https down to
+    http (from http up to https on the usual ports is fine)."""
     pa, pb = urllib.parse.urlsplit(a), urllib.parse.urlsplit(b)
-    return (pa.hostname or "") == (pb.hostname or "") and not (pa.scheme == "https" and pb.scheme != "https")
+    ha, hb = (pa.hostname or "").lower(), (pb.hostname or "").lower()
+    if not ha or ha != hb:
+        return False
+    try:
+        porta, portb = pa.port, pb.port
+    except ValueError:
+        return False
+    usual = {"http": 80, "https": 443}
+    if pa.scheme == pb.scheme:
+        return pa.scheme in usual and (porta or usual[pa.scheme]) == (portb or usual[pb.scheme])
+    return pa.scheme == "http" and pb.scheme == "https" and porta in (None, 80) and portb in (None, 443)
+
+
+DEFAULT_UA = "Mozilla/5.0 (X11; Linux x86_64) dlm/" + VERSION
 
 
 class _WebOnlyRedirects(urllib.request.HTTPRedirectHandler):
@@ -515,7 +534,7 @@ class _WebOnlyRedirects(urllib.request.HTTPRedirectHandler):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is None:
             return None
-        if not same_site(req.full_url, newurl):
+        if not same_origin(req.full_url, newurl):
             self.left = True
         if self.left:
             for key in list(new.headers):
@@ -535,7 +554,7 @@ def probe_sync(url, referer="", cookies="", user_agent="", proxy="", timeout=12,
     redirects = _WebOnlyRedirects()
     opener = urllib.request.build_opener(
         redirects, urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {}))
-    headers = {"User-Agent": user_agent or "Mozilla/5.0 (X11; Linux x86_64) dlm/" + VERSION,
+    headers = {"User-Agent": user_agent or DEFAULT_UA,
                "Accept": "*/*", "Accept-Encoding": "identity"}
     if referer:
         headers["Referer"] = referer
@@ -600,6 +619,372 @@ def probe_sync(url, referer="", cookies="", user_agent="", proxy="", timeout=12,
             "finalUrl": final_seen if final_seen != url else ""}
 
 
+class FetchError(OSError):
+    """Why a fetch stopped; a permanent one isn't worth another try."""
+
+    def __init__(self, message, permanent=False):
+        super().__init__(message)
+        self.permanent = permanent
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Hand every redirect back to the caller, which decides about each hop."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+REDIRECT_CODES = (301, 302, 303, 307, 308)
+
+
+def open_checked(url, cookies="", extra=(), referer="", user_agent="", proxy="",
+                 timeout=30, offset=0, hops=10):
+    """GET url, following its redirects one hop at a time. Cookies, extra
+    headers and a login go to a hop only while every hop so far stayed on the
+    link's own origin (same_origin); once one leaves it they are gone for good.
+    Returns the open response; HTTP errors other than redirects raise."""
+    opener = urllib.request.build_opener(
+        _NoRedirects(), urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {}))
+    portable = {"User-Agent": user_agent or DEFAULT_UA, "Accept": "*/*", "Accept-Encoding": "identity"}
+    if referer:
+        portable["Referer"] = referer
+    private = {}
+    if cookies:
+        private["Cookie"] = cookies
+    for line in extra:
+        key, _, value = line.partition(":")
+        if key.strip():
+            private[key.strip()] = value.strip()
+    first, carry = url, True
+    for _ in range(hops + 1):
+        if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+            raise FetchError("a redirect led somewhere other than a web address", permanent=True)
+        carry = carry and same_origin(first, url)
+        headers = {**portable, **private} if carry else dict(portable)
+        if offset:
+            headers["Range"] = "bytes=%d-" % offset
+        try:
+            return opener.open(urllib.request.Request(url, headers=headers), timeout=timeout)
+        except urllib.error.HTTPError as e:
+            location = e.headers.get("Location", "") if e.code in REDIRECT_CODES else ""
+            if not location:
+                raise
+            e.close()
+            url = urllib.parse.urljoin(url, location.strip())
+    raise FetchError("too many redirects", permanent=True)
+
+
+def checksum_ok(path, spec):
+    """Whether a file matches an aria2-style checksum, "sha-256=hex"."""
+    algo, _, want = spec.partition("=")
+    algo, want = algo.strip().lower(), want.strip().lower()
+    if algo == "adler32":
+        value = 1
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                value = zlib.adler32(block, value)
+        return "%08x" % value == want
+    try:
+        h = hashlib.new(algo.replace("-", ""))
+    except ValueError:
+        return False
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest() == want
+
+
+def place_file(part, target):
+    """Give a finished file its name, never over a file that is there."""
+    base, ext = os.path.splitext(target)
+    for n in range(10000):
+        name = target if n == 0 else "%s.%d%s" % (base, n, ext)
+        try:
+            os.link(part, name)
+        except FileExistsError:
+            continue
+        except OSError:
+            # No hard links here (FAT, exFAT): check, then rename.
+            if os.path.lexists(name):
+                continue
+            os.rename(part, name)
+            return name
+        os.unlink(part)
+        return name
+    raise FetchError("no free name for %s" % os.path.basename(target), permanent=True)
+
+
+def fetch_once(conf, tag, say):
+    """One go at a fetch. True when the whole file is in the part file, False
+    when it has to start again from the beginning."""
+    part = conf["part"]
+    gone = os.path.basename(part)
+    try:
+        st = os.lstat(part)
+    except FileNotFoundError:
+        st = None
+    if st is not None and (conf.get("fresh") or not stat.S_ISREG(st.st_mode)):
+        raise FetchError("a file named %s is in the way" % gone, permanent=True)
+    offset = st.st_size if st is not None else 0
+    try:
+        resp = open_checked(conf["url"], conf.get("cookies", ""), conf.get("headers", ()),
+                            conf.get("referer", ""), conf.get("userAgent", ""), conf.get("proxy", ""),
+                            30, offset)
+    except urllib.error.HTTPError as e:
+        if e.code != 416 or not offset:
+            raise
+        m = re.match(r"bytes \*/(\d+)", e.headers.get("Content-Range", ""))
+        e.close()
+        if m and int(m.group(1)) == offset:
+            return True                     # it was all here already
+        os.truncate(part, 0)
+        return False
+    with resp:
+        status, headers = resp.status, resp.headers
+        if status == 206:
+            m = re.match(r"bytes (\d+)-\d+/(\d+|\*)", headers.get("Content-Range", ""))
+            if not m or int(m.group(1)) != offset:
+                os.truncate(part, 0)
+                return False
+            total = int(m.group(2)) if m.group(2) != "*" else -1
+        elif status == 200:
+            offset = 0                      # the whole file again
+            length = headers.get("Content-Length", "")
+            total = int(length) if length.isdigit() else -1
+        else:
+            raise FetchError("the server answered %d" % status, permanent=True)
+        flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        if st is None:
+            flags |= os.O_EXCL
+        try:
+            fd = os.open(part, flags, 0o644)
+        except FileExistsError:
+            raise FetchError("a file named %s is in the way" % gone, permanent=True)
+        except OSError as e:
+            raise FetchError("couldn't write to the drive: %s" % e.strerror, permanent=True)
+        if st is None:
+            say("%s-part]" % tag)           # the part file is ours: it may be deleted with the download
+        limit = max(0, int(conf.get("limit") or 0))
+        done = offset
+        start = time.monotonic()
+        window, last = [(start, done)], 0.0
+        with os.fdopen(fd, "wb") as f:
+            try:
+                f.seek(offset)
+                f.truncate(offset)
+                while True:
+                    chunk = resp.read(1 << 17)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    done += len(chunk)
+                    t = time.monotonic()
+                    if limit:
+                        ahead = (done - offset) / limit - (t - start)
+                        if ahead > 0:
+                            time.sleep(ahead)
+                            t = time.monotonic()
+                    if t - last >= 0.5:
+                        window = [w for w in window if t - w[0] <= 3] + [(t, done)]
+                        t0, d0 = window[0]
+                        speed = int((done - d0) / (t - t0)) if t > t0 else 0
+                        say("%s] %d|%d|%d" % (tag, done, total, speed))
+                        last = t
+                f.flush()
+                os.fsync(f.fileno())
+            except OSError as e:
+                if isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError)):
+                    raise
+                raise FetchError("couldn't write to the drive: %s" % (e.strerror or e), permanent=True)
+    if total > 0 and done < total:
+        raise FetchError("the connection closed early")
+    say("%s] %d|%d|0" % (tag, done, total if total > 0 else done))
+    return True
+
+
+def fetch_main(conf_path):
+    """dlm.py _fetch CONF: the engine's own transfer of a web file whose
+    cookies, extra headers or login must stay on the link's own origin, which
+    aria2 can't promise (open_checked). One connection; picks up where its
+    .dlm-part file ends; prints progress lines for the engine like yt-dlp."""
+    try:
+        with open(conf_path, encoding="utf-8") as f:
+            conf = json.load(f)
+    finally:
+        remove_quietly(conf_path)
+    tag = "[dlm-%s" % conf["mark"]
+
+    def say(line):
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+    def fail(message):
+        sys.stderr.write("ERROR: %s\n" % message)
+        sys.stderr.flush()
+        return 1
+
+    tries, attempt, last = max(0, int(conf.get("tries", 5))), 0, ""
+    try:
+        while True:
+            attempt += 1
+            wait = min(30, 2 * attempt)
+            try:
+                if fetch_once(conf, tag, say):
+                    break
+                last, wait = "the server started the file over", 0
+            except FetchError as e:
+                if e.permanent:
+                    return fail(e)
+                last = str(e)
+            except urllib.error.HTTPError as e:
+                last = "the server answered %d %s" % (e.code, e.reason)
+                if 400 <= e.code < 500 and e.code not in (408, 425, 429):
+                    return fail(last)
+            except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
+                last = str(getattr(e, "reason", None) or e) or type(e).__name__
+            if tries and attempt >= tries:
+                return fail(last)
+            time.sleep(wait)
+        if conf.get("checksum") and not checksum_ok(conf["part"], conf["checksum"]):
+            remove_quietly(conf["part"])
+            return fail("the file's checksum doesn't match")
+        final = place_file(conf["part"], conf["target"])
+    except KeyboardInterrupt:               # paused or removed: the engine sent SIGINT
+        return 130
+    except OSError as e:
+        return fail(e)
+    say("%s-file] %s" % (tag, json.dumps(final)))
+    return 0
+
+
+def web_credentials(it):
+    """Whether a web download carries cookies, extra headers or a login."""
+    return urllib.parse.urlsplit(it.get("url", "")).scheme in ("http", "https") and bool(
+        it.get("cookies") or it.get("headers") or it.get("opts", {}).get("user"))
+
+
+def credential_headers(it):
+    """A download's extra headers, with its login as an Authorization header."""
+    extra = list(it.get("headers", []))
+    opts = it.get("opts", {})
+    if opts.get("user"):
+        login = "%s:%s" % (opts["user"], it.get("password", ""))
+        extra.append("Authorization: Basic " + base64.b64encode(login.encode()).decode())
+    return extra
+
+
+def aria2_started(it):
+    """Whether aria2 already holds part of the file (its control file is
+    there): our own fetch can't carry on from aria2's partial file."""
+    path = it.get("path") or ""
+    return bool(path) and inside(path, it.get("dir") or "") and is_file(path + ".aria2")
+
+
+def runs_here(it):
+    """Whether a helper the engine runs does the download (yt-dlp for videos,
+    our own fetch for web files that need cookies or a login), not aria2."""
+    return it["kind"] == "video" or it.get("engine") == "self"
+
+
+def video_temp(it):
+    """The download's own folder for yt-dlp's partial files."""
+    return os.path.join(it["dir"], ".dlm-video-%s" % it["id"])
+
+
+def stamp(path):
+    """[path, device, inode] of a regular file, or zeros when there's none."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return [path, 0, 0]
+    return [path, st.st_dev, st.st_ino] if stat.S_ISREG(st.st_mode) else [path, 0, 0]
+
+
+def is_file(path):
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def owned_files(it):
+    """What removing a download with its files may delete: the files its
+    engine reported, each only if it is still the very file it wrote (device
+    and inode noted when it finished), and the download's own partial data.
+    Never anything found by its name alone. Returns (files, folders); a folder
+    is (path, whole): a whole one is the download's alone, the others are
+    removed only once they are empty."""
+    folder = it.get("dir") or ""
+    files, folders = [], []
+
+    def ours(p):
+        return bool(p) and os.path.isabs(p) and inside(p, folder)
+
+    def unchanged(entry):
+        p, dev, ino = (list(entry) + [0, 0])[:3]
+        if not (ours(p) and dev and ino):
+            return False
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return False
+        return stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) == (dev, ino)
+
+    tracked = it.get("files")
+    listed = [e for e in tracked or [] if isinstance(e, list) and e and isinstance(e[0], str)]
+    files += [e[0] for e in listed if unchanged(e)]
+    kind, path = it["kind"], it.get("path") or ""
+    if kind == "torrent":
+        control = path + ".aria2" if ours(path) else ""
+        if control and is_file(control):
+            # Still downloading: every file aria2 listed for it is its own.
+            files += [e[0] for e in listed if ours(e[0]) and is_file(e[0]) and e[0] not in files]
+            files.append(control)
+        if ours(path) and os.path.isdir(path) and not os.path.islink(path):
+            folders.append((path, False))
+    elif kind == "video":
+        temp = video_temp(it)
+        if ours(temp) and os.path.isdir(temp) and not os.path.islink(temp):
+            folders.append((temp, True))
+    else:
+        if not path and it.get("name"):
+            path = os.path.join(folder, it["name"])
+        if ours(path):
+            if it.get("engine") == "self":
+                if it.get("partMade") and is_file(path + PART_SUFFIX):
+                    files.append(path + PART_SUFFIX)
+            elif is_file(path + ".aria2"):
+                # Still downloading: aria2's control file says the file is its own.
+                files += [p for p in (path, path + ".aria2") if is_file(p) and p not in files]
+    if tracked is None and kind != "torrent" and it.get("status") == "done" and ours(path) \
+            and is_file(path) and it.get("total", -1) > 0 and os.path.getsize(path) == it["total"] \
+            and path not in files:
+        files.append(path)      # finished before downloads kept a record: its size must match
+    return files, folders
+
+
+def remove_folder(top, whole):
+    """Remove a download's folder: all of it if it is the download's alone,
+    else only the folders in it that are left empty."""
+    if os.path.islink(top) or not os.path.isdir(top):
+        return
+    if whole:
+        shutil.rmtree(top, ignore_errors=True)
+        return
+    for root, dirs, _ in os.walk(top, topdown=False):
+        for d in dirs:
+            p = os.path.join(root, d)
+            if not os.path.islink(p):
+                try:
+                    os.rmdir(p)
+                except OSError:
+                    pass
+    try:
+        os.rmdir(top)
+    except OSError:
+        pass
+
+
 def fs_type(path, mountinfo=None):
     """The filesystem type of the mount holding path, from /proc/self/mountinfo."""
     path = os.path.realpath(path)
@@ -642,6 +1027,8 @@ def partial_on_disk(path):
             st = os.stat(path)
             if stat.S_ISREG(st.st_mode):
                 return st.st_blocks * 512
+        if path and is_file(path + PART_SUFFIX):
+            return os.lstat(path + PART_SUFFIX).st_blocks * 512
     except OSError:
         pass
     return 0
@@ -754,6 +1141,9 @@ class Aria2:
             "dir": os.path.expanduser(settings["dir"]),
             "continue": "false", "auto-file-renaming": "true", "allow-overwrite": "false",
             "content-disposition-default-utf8": "true", "file-allocation": "none",
+            # Not a copy of every .torrent handed over in the download folder:
+            # the engine keeps its own way back to each (torrentFile, url).
+            "rpc-save-upload-metadata": "false",
             "max-concurrent-downloads": str(settings["maxActive"]),
             "max-overall-download-limit": str(settings["speedLimit"]),
             "max-overall-upload-limit": str(settings["uploadLimit"]),
@@ -861,6 +1251,10 @@ class Daemon:
         self.save_due = False
         self.watching = None
         self.videos = {}
+        # aria2 may answer a poll before an add it got at the same moment: a
+        # download is lost only if its add was confirmed before the poll left.
+        self.launching = set()
+        self.added_at = {}
         self.clip_proc = None
         self.clip_last = ""
         self.clip_own = ""
@@ -911,7 +1305,7 @@ class Daemon:
 
     def public(self, it):
         out = {k: v for k, v in it.items()
-               if k not in SECRET_FIELDS and k not in ("opts", "pausing", "pauseTo", "torrentFile")}
+               if k not in SECRET_FIELDS and k not in ("opts", "pausing", "pauseTo", "torrentFile", "files")}
         opts = it.get("opts", {})
         out["connections"] = opts.get("connections", 0)
         out["limit"] = opts.get("speedLimit", 0)
@@ -1158,16 +1552,12 @@ class Daemon:
             o["user-agent"] = ua
         if opts.get("referer"):
             o["referer"] = opts["referer"]
-        headers = list(it.get("headers", []))
-        if it.get("cookies"):
-            headers.append("Cookie: " + it["cookies"])
-        if headers:
-            o["header"] = headers
-        if opts.get("user"):
-            scheme = urllib.parse.urlsplit(it["url"]).scheme
-            prefix = "ftp" if scheme in ("ftp", "sftp") else "http"
-            o[prefix + "-user"] = opts["user"]
-            o[prefix + "-passwd"] = it.get("password", "")
+        # Never cookies, extra headers or a web login: aria2 sends them on to
+        # any host a redirect names. A web file that needs them is fetched
+        # here (run_fetch), and so is a .torrent behind them (fetch_small).
+        if opts.get("user") and urllib.parse.urlsplit(it["url"]).scheme in ("ftp", "sftp"):
+            o["ftp-user"] = opts["user"]
+            o["ftp-passwd"] = it.get("password", "")
         if opts.get("checksum"):
             o["checksum"] = opts["checksum"]
         if it["kind"] == "torrent":
@@ -1183,7 +1573,11 @@ class Daemon:
     async def launch(self, it, paused=False, resume=False):
         """Hand an item to its engine."""
         it["error"] = ""
-        if it["kind"] == "video":
+        if it["kind"] == "file" and not it.get("engine") and web_credentials(it):
+            # Begun by aria2 before downloads were told apart: it carries on
+            # there, without the cookies and login, rather than start over.
+            it["engine"] = "aria2" if aria2_started(it) else await self.pick_engine(it)
+        if runs_here(it):
             it["status"] = "paused" if paused else "queued"
             self.wake.set()
             return
@@ -1203,42 +1597,61 @@ class Daemon:
             return
         it["gid"] = new_gid()
         options = self.aria2_options(it, paused=paused, resume=resume)
+        self.launching.add(it["id"])
         try:
             if it.get("torrentFile"):
                 with open(it["torrentFile"], "rb") as f:
                     data = base64.b64encode(f.read(32 << 20)).decode()
                 await self.aria2.call("aria2.addTorrent", data, [], options)
+            elif it["kind"] == "torrent" and web_credentials(it):
+                await self.aria2.call("aria2.addTorrent", await self.fetch_small(it), [], options)
             else:
-                url = await self.keep_credentials_home(it, options)
-                await self.aria2.call("aria2.addUri", [url] + it.get("mirrors", []), options)
+                await self.aria2.call("aria2.addUri", [it["url"]] + it.get("mirrors", []), options)
             it["status"] = "paused" if paused else "queued"
         except (RpcError, OSError) as e:
             it["status"], it["error"], it["gid"] = "error", str(e)[:300], ""
             it["finished"] = now()
+        finally:
+            self.launching.discard(it["id"])
+            self.added_at[it["id"]] = asyncio.get_running_loop().time()
         self.wake.set()
 
-    async def keep_credentials_home(self, it, options):
-        """aria2 sends a download's cookies, extra headers and login to every
-        host a redirect leads it to. Follow the redirects here first; if they
-        leave the link's host (or step down from https), give aria2 where they
-        end, without those. Done at every start, so expiring links refresh."""
-        url = it["url"]
+    async def pick_engine(self, it):
+        """Who downloads a web file that came with cookies, extra headers or
+        a login. aria2 would send them on to any host a redirect names, so it
+        never gets them: if the server hands out the same file without them,
+        aria2 fetches it bare; if not, our own fetch does, deciding about
+        each redirect as it comes (open_checked). Decided once per download."""
         opts = it.get("opts", {})
-        if urllib.parse.urlsplit(url).scheme not in ("http", "https") or not (
-                it.get("cookies") or it.get("headers") or opts.get("user")):
-            return url
-        extra = list(it.get("headers", []))
-        if opts.get("user"):
-            login = "%s:%s" % (opts["user"], it.get("password", ""))
-            extra.append("Authorization: Basic " + base64.b64encode(login.encode()).decode())
-        info = await self.probe(url, opts.get("referer", ""), it.get("cookies", ""),
-                                opts.get("userAgent", ""), extra)
-        if info.get("sameHost", True):
-            return url
-        for key in ("header", "http-user", "http-passwd"):
-            options.pop(key, None)
-        log.info("%s: redirected off its host; cookies and login stay behind", it["id"])
-        return info.get("finalUrl") or url
+        referer, ua = opts.get("referer", ""), opts.get("userAgent", "")
+        with_them, bare = await asyncio.gather(
+            self.probe(it["url"], referer, it.get("cookies", ""), ua, credential_headers(it)),
+            self.probe(it["url"], referer, "", ua))
+        same = bool(with_them.get("ok") and bare.get("ok") and with_them.get("size", -1) > 0
+                    and bare.get("size") == with_them.get("size")
+                    and bare.get("page") == with_them.get("page"))
+        log.info("%s: %s", it["id"], "comes the same without its cookies and login; aria2 gets it without them"
+                 if same else "needs its cookies or login; fetched here, every redirect checked")
+        return "aria2" if same else "self"
+
+    async def fetch_small(self, it, cap=32 << 20):
+        """A .torrent that needs cookies or a login, fetched with every
+        redirect checked (open_checked), as base64 for aria2.addTorrent."""
+        opts = it.get("opts", {})
+
+        def get():
+            try:
+                with open_checked(it["url"], it.get("cookies", ""), credential_headers(it),
+                                  opts.get("referer", ""), opts.get("userAgent") or self.settings["userAgent"],
+                                  self.settings["proxy"], 30) as resp:
+                    data = resp.read(cap + 1)
+            except (OSError, ValueError, http.client.HTTPException) as e:
+                raise FetchError("couldn't get the .torrent: %s" % (getattr(e, "reason", None) or e))
+            if len(data) > cap:
+                raise FetchError("the .torrent is too big")
+            return base64.b64encode(data).decode()
+
+        return await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(None, get), 120)
 
     # -- the engines report back ---------------------------------------------
 
@@ -1247,6 +1660,7 @@ class Daemon:
                    if it["kind"] != "video" and it["gid"] and it["status"] in ("active", "queued", "paused", "seeding")]
         if not managed or not self.aria2.alive():
             return
+        sent = asyncio.get_running_loop().time()
         try:
             active, waiting, stopped = await self.aria2.multicall([
                 ("aria2.tellActive", Aria2.KEYS),
@@ -1266,6 +1680,8 @@ class Daemon:
         for it in managed:
             st = seen.get(it["gid"])
             if st is None:
+                if it["id"] in self.launching or self.added_at.get(it["id"], 0) >= sent:
+                    continue        # added while this poll was on its way
                 if it["status"] in ("active", "queued", "paused"):
                     log.warning("aria2 lost %s, adding it again", it["id"])
                     await self.launch(it, paused=it["status"] == "paused", resume=bool(it.get("path")))
@@ -1381,6 +1797,9 @@ class Daemon:
             top = top_entry(status.get("files"), it["dir"])
             if top and inside(top, it["dir"]):
                 it["path"] = top
+            it["files"] = [[f["path"], 0, 0] for f in (status.get("files") or [])[:MAX_TRACKED]
+                           if isinstance(f, dict) and os.path.isabs(f.get("path") or "")
+                           and inside(f["path"], it["dir"])]
             if it["category"] == "other":
                 biggest = max(status.get("files") or [{}], key=lambda f: as_int(f.get("length"), 0))
                 it["category"] = category_of(biggest.get("path", ""))
@@ -1409,6 +1828,12 @@ class Daemon:
         it["speed"], it["eta"] = 0, -1
         if it.get("total", -1) > 0:
             it["done"] = it["total"]
+        # What it wrote, as its engine reported it, so removing it with its
+        # files can check each is still the same file (owned_files).
+        paths = [e[0] for e in it.get("files") or [] if isinstance(e, list) and e]
+        if it["kind"] not in ("torrent", "video") and it.get("path"):
+            paths = [it["path"]]
+        it["files"] = [stamp(p) for p in paths[:MAX_TRACKED] if inside(p, it["dir"])]
         for secret in SECRET_FIELDS:
             it.pop(secret, None)
         log.info("finished %s", it["id"])
@@ -1438,7 +1863,7 @@ class Daemon:
         quality = opts.get("format") or "best"
         tag = "[dlm-%s" % mark
         argv = [self.ytdlp, "--newline", "--no-colors", "--progress", "--no-mtime",
-                "--concurrent-fragments", "8", "-P", it["dir"],
+                "--concurrent-fragments", "8", "-P", it["dir"], "-P", "temp:" + video_temp(it),
                 "-o", "%(title).150B [%(id)s].%(ext)s",
                 "--progress-template",
                 "download:" + tag + "] %(progress.status)s|%(progress.downloaded_bytes)s|"
@@ -1465,36 +1890,46 @@ class Daemon:
         argv += ["--batch-file", "-"]
         return argv
 
-    def video_slots(self):
-        running = sum(1 for p in self.videos.values() if p.returncode is None)
-        return self.settings["videoActive"] - running
+    def running_helpers(self, video):
+        return sum(1 for iid, p in self.videos.items()
+                   if (p is None or p.returncode is None)
+                   and (self.items.get(iid, {}).get("kind") == "video") == video)
 
     async def start_videos(self):
+        """Start what helpers download (videos, and web files fetched here),
+        each up to its limit."""
         queued = sorted((it for it in self.items.values()
-                         if it["kind"] == "video" and it["status"] == "queued" and it["id"] not in self.videos),
+                         if runs_here(it) and it["status"] == "queued" and it["id"] not in self.videos),
                         key=lambda i: i["seq"])
-        if queued and not self.ytdlp:
-            for it in queued:
+        videos = [it for it in queued if it["kind"] == "video"]
+        files = [it for it in queued if it["kind"] != "video"]
+        if videos and not self.ytdlp:
+            for it in videos:
                 it["status"], it["error"] = "error", "yt-dlp is not installed"
             self.touch()
-            return
-        for it in queued[:max(0, self.video_slots())]:
+            videos = []
+        for it in videos[:max(0, self.settings["videoActive"] - self.running_helpers(True))]:
             self.videos[it["id"]] = None
             asyncio.create_task(self.run_video(it))
+        in_aria2 = sum(1 for i in self.items.values() if i["gid"] and i["status"] == "active")
+        for it in files[:max(0, self.settings["maxActive"] - self.running_helpers(False) - in_aria2)]:
+            self.videos[it["id"]] = None
+            asyncio.create_task(self.run_fetch(it))
 
-    async def run_video(self, it):
-        mark = secrets.token_hex(8)
-        tag = "[dlm-%s" % mark
-        conf = os.path.join(RUNTIME_DIR, "ytdlp-%s.conf" % it["id"])
+    async def run_child(self, it, make_argv, conf, stdin, on_line, what):
+        """Run a helper for an item (yt-dlp, or our own fetch) and follow it:
+        on_line gets each line it prints, and its last "ERROR:" line becomes
+        the item's error if it fails."""
         try:
             os.makedirs(it["dir"], exist_ok=True)
             proc = await asyncio.create_subprocess_exec(
-                *self.video_argv(it, mark), stdin=asyncio.subprocess.PIPE,
+                *make_argv(), stdin=asyncio.subprocess.PIPE if stdin else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 start_new_session=True, limit=1 << 20)
-            proc.stdin.write((it["url"] + "\n").encode())
-            await proc.stdin.drain()
-            proc.stdin.close()
+            if stdin:
+                proc.stdin.write(stdin)
+                await proc.stdin.drain()
+                proc.stdin.close()
         except (OSError, ConnectionError) as e:
             remove_quietly(conf)
             self.videos.pop(it["id"], None)
@@ -1516,22 +1951,58 @@ class Daemon:
                     errors.append(text[:300])
                     del errors[:-8]
 
+        err_task = asyncio.create_task(read_err())
+        while True:
+            line = await proc.stdout.readline()
+            if not line:
+                break
+            on_line(line.decode("utf-8", "replace").rstrip("\n"))
+        await proc.wait()
+        await err_task
+        remove_quietly(conf)
+        self.videos.pop(it["id"], None)
+        it["speed"], it["conns"], it["eta"] = 0, 0, -1
+        if it.get("pausing"):
+            it["status"] = it.get("pauseTo", "paused")
+        elif it["status"] == "stopped":
+            pass
+        elif proc.returncode == 0:
+            await self.finished(it)
+        else:
+            it["status"] = "error"
+            it["finished"] = now()
+            message = next((e for e in reversed(errors) if e.startswith("ERROR:")),
+                           errors[-1] if errors else "")
+            it["error"] = (message[6:].strip() if message.startswith("ERROR:") else message) or \
+                "%s stopped with code %s" % (what, proc.returncode)
+            self.notify_failed(it)
+        it.pop("pausing", None)
+        it.pop("pauseTo", None)
+        self.touch()
+
+    async def run_video(self, it):
+        mark = secrets.token_hex(8)
+        tag = "[dlm-%s" % mark
+        conf = os.path.join(RUNTIME_DIR, "ytdlp-%s.conf" % it["id"])
+
+        def make_argv():
+            temp = video_temp(it)
+            if os.path.islink(temp):
+                raise OSError("%s is a link" % temp)
+            os.makedirs(temp, mode=0o700, exist_ok=True)
+            return self.video_argv(it, mark)
+
         def num(v):
             try:
                 return float(v)
             except ValueError:
                 return -1
 
-        err_task = asyncio.create_task(read_err())
-        while True:
-            line = await proc.stdout.readline()
-            if not line:
-                break
-            text = line.decode("utf-8", "replace").rstrip("\n")
+        def on_line(text):
             if text.startswith(tag + "] "):
                 f = text[len(tag) + 2:].split("|")
                 if len(f) < 8:
-                    continue
+                    return
                 got, total, estimate, speed, eta = (num(x) for x in f[1:6])
                 total = total if total > 0 else estimate
                 it["done"] = int(max(0, got))
@@ -1551,30 +2022,71 @@ class Daemon:
                 if os.path.isabs(path) and inside(path, it["dir"]):
                     it["path"] = path
                     it["name"] = safe_name(os.path.basename(path)) or it["name"]
+                    files = it.setdefault("files", [])
+                    if len(files) < MAX_TRACKED and path not in [e[0] for e in files]:
+                        files.append([path, 0, 0])
                     if os.path.isfile(path):
                         it["total"] = it["done"] = os.path.getsize(path)
-        await proc.wait()
-        await err_task
-        remove_quietly(conf)
-        self.videos.pop(it["id"], None)
-        it["speed"], it["conns"], it["eta"] = 0, 0, -1
-        if it.get("pausing"):
-            it["status"] = it.get("pauseTo", "paused")
-        elif it["status"] == "stopped":
-            pass
-        elif proc.returncode == 0:
-            await self.finished(it)
-        else:
-            it["status"] = "error"
-            it["finished"] = now()
-            message = next((e for e in reversed(errors) if e.startswith("ERROR:")),
-                           errors[-1] if errors else "")
-            it["error"] = (message[6:].strip() if message.startswith("ERROR:") else message) or \
-                "yt-dlp stopped with code %s" % proc.returncode
+
+        await self.run_child(it, make_argv, conf, (it["url"] + "\n").encode(), on_line, "yt-dlp")
+        if it["status"] == "done":
+            remove_folder(video_temp(it), True)
+
+    async def run_fetch(self, it):
+        """A web file whose cookies, extra headers or login aria2 can't be
+        trusted with: our own fetch (dlm.py _fetch) gets it, checking every
+        redirect (open_checked)."""
+        target = os.path.join(it["dir"], safe_name(it.get("name", "")) or "download")
+        problem = "" if inside(target, it["dir"]) else "the file's name leads out of its folder"
+        problem = problem or space_problem(it["dir"], it.get("total", -1), it.get("done", 0),
+                                           partial_on_disk(target))
+        if problem:
+            self.videos.pop(it["id"], None)
+            it["status"], it["error"], it["finished"] = "error", problem, now()
+            log.info("%s: not started, %s", it["id"], problem)
             self.notify_failed(it)
-        it.pop("pausing", None)
-        it.pop("pauseTo", None)
-        self.touch()
+            self.touch()
+            return
+        mark = secrets.token_hex(8)
+        tag = "[dlm-%s" % mark
+        conf = os.path.join(RUNTIME_DIR, "fetch-%s.json" % it["id"])
+        opts, s = it.get("opts", {}), self.settings
+
+        def make_argv():
+            # The cookies and login go in a 0600 file, never on a command line.
+            write_private(conf, json.dumps({
+                "mark": mark, "url": it["url"], "target": target, "part": target + PART_SUFFIX,
+                "fresh": not it.get("partMade"), "cookies": it.get("cookies", ""),
+                "headers": credential_headers(it), "referer": opts.get("referer", ""),
+                "userAgent": opts.get("userAgent") or s["userAgent"], "proxy": s["proxy"],
+                "limit": opts.get("speedLimit") or s["speedLimit"], "tries": s["maxTries"],
+                "checksum": opts.get("checksum", "")}))
+            return [sys.executable, "-I", "-B", os.path.abspath(__file__), "_fetch", conf]
+
+        def on_line(text):
+            if text.startswith(tag + "] "):
+                f = text[len(tag) + 2:].split("|")
+                if len(f) < 3:
+                    return
+                done, total, speed = (as_int(x, -1) for x in f[:3])
+                it["done"] = max(0, done)
+                if total > 0:
+                    it["total"] = total
+                it["speed"] = max(0, speed)
+                it["eta"] = int((it["total"] - it["done"]) / it["speed"]) \
+                    if it["speed"] > 0 and it.get("total", -1) > 0 else -1
+                it["conns"] = 1
+            elif text == tag + "-part]":
+                it["partMade"] = True
+                self.touch(save=True)
+            elif text.startswith(tag + "-file] "):
+                path = json_text(text[len(tag) + 7:])
+                if os.path.isabs(path) and inside(path, it["dir"]):
+                    it["path"] = path
+                    it["name"] = safe_name(os.path.basename(path)) or it["name"]
+                    it["partMade"] = False
+
+        await self.run_child(it, make_argv, conf, None, on_line, "the download")
 
     def stop_video(self, it, to="paused"):
         proc = self.videos.get(it["id"])
@@ -1734,34 +2246,17 @@ class Daemon:
             spawn(["xdg-open", folder])
 
     def delete_files(self, it):
-        """Remove what this download wrote, and nothing else."""
-        path = self.target_path(it)
-        if not path:
-            return
-        parent = os.path.dirname(path)
-        base = os.path.basename(path)
-        if not base or os.path.realpath(parent) == "/" or os.path.realpath(path) in (
-                os.path.realpath(HOME), os.path.realpath(it["dir"])):
-            return
-        candidates = [path, path + ".aria2", path + ".part", path + ".ytdl"]
-        if it["kind"] == "video":
-            stem = os.path.splitext(base)[0]
+        """Remove what this download wrote, and nothing else (owned_files)."""
+        files, folders = owned_files(it)
+        for p in files:
             try:
-                for entry in os.listdir(parent):
-                    if entry.startswith(stem) and entry != base and (
-                            ".part" in entry or entry.endswith(".ytdl") or re.search(r"\.f\d+\.", entry)):
-                        candidates.append(os.path.join(parent, entry))
-            except OSError:
+                os.unlink(p)
+            except FileNotFoundError:
                 pass
-        for c in candidates:
-            try:
-                if os.path.islink(c) or os.path.isfile(c):
-                    os.unlink(c)
-                elif os.path.isdir(c) and it["kind"] == "torrent" \
-                        and os.path.realpath(os.path.dirname(c)) == os.path.realpath(it["dir"]):
-                    shutil.rmtree(c)
             except OSError as e:
                 log.warning("can't delete a file of %s: %s", it["id"], e.strerror)
+        for top, whole in folders:
+            remove_folder(top, whole)
 
     # -- commands from the bar, the CLI and the browser ----------------------
 
@@ -1781,7 +2276,7 @@ class Daemon:
     async def do_pause(self, items):
         for it in items:
             if it["status"] in ("active", "queued"):
-                if it["kind"] == "video":
+                if runs_here(it):
                     self.stop_video(it, "paused")
                     if it["id"] not in self.videos:
                         it["status"] = "paused"
@@ -1803,7 +2298,7 @@ class Daemon:
             if it["status"] not in ("paused", "later", "error", "stopped"):
                 continue
             it["sched"] = from_schedule
-            if it["kind"] == "video":
+            if runs_here(it):
                 it["status"], it["error"] = "queued", ""
             elif it["gid"] and it["status"] == "paused":
                 try:
@@ -1817,7 +2312,7 @@ class Daemon:
 
     async def do_remove(self, items, delete_files=False):
         for it in items:
-            if it["kind"] == "video":
+            if runs_here(it):
                 if it["id"] in self.videos:
                     proc = self.videos.get(it["id"])
                     self.stop_video(it, "stopped")
@@ -2036,7 +2531,8 @@ class Daemon:
         elif cmd == "redownload":
             for it in self.pick(req):
                 if it["status"] in FINAL:
-                    it.update(status="stopped", path="", done=0, finished=0, error="")
+                    it.update(status="stopped", path="", done=0, finished=0, error="", files=[], partMade=False)
+                    it.pop("engine", None)
                     await self.do_resume([it])
         elif cmd == "remove":
             await self.do_remove(self.pick(req), bool(req.get("deleteFiles")))
@@ -2286,7 +2782,7 @@ class Daemon:
             if running:
                 log.info("schedule: stopping %d", len(running))
                 for it in running:
-                    if it["kind"] == "video":
+                    if runs_here(it):
                         self.stop_video(it, "later")
                     elif it["gid"]:
                         try:
@@ -2344,7 +2840,7 @@ class Daemon:
         live = sorted((it for it in self.items.values() if it["status"] in ("active", "queued", "paused")),
                       key=lambda i: i["seq"])
         for it in live:
-            if it["kind"] == "video":
+            if runs_here(it):
                 it["status"] = "queued" if it["status"] in ("active", "queued") else "paused"
                 continue
             await self.launch(it, paused=it["status"] == "paused", resume=bool(it.get("path")))
@@ -2477,7 +2973,7 @@ class Daemon:
             server.close()
             self.broadcast({"ev": "bye"})
             for it in list(self.items.values()):
-                if it["kind"] == "video" and it["id"] in self.videos:
+                if runs_here(it) and it["id"] in self.videos:
                     self.stop_video(it, "queued")
             for proc in [p for p in self.videos.values() if p is not None]:
                 try:
@@ -2485,7 +2981,7 @@ class Daemon:
                 except asyncio.TimeoutError:
                     pass
             for it in self.items.values():
-                if it["kind"] == "video" and it["status"] == "active":
+                if runs_here(it) and it["status"] == "active":
                     it["status"] = "queued"
             if self.clip_proc and self.clip_proc.returncode is None:
                 self.clip_proc.terminate()
@@ -2834,4 +3330,6 @@ if __name__ == "__main__":
     # Chrome starts the native host with the extension's origin as its argument.
     if len(sys.argv) > 1 and sys.argv[1].startswith("chrome-extension://"):
         sys.exit(native_host())
+    if len(sys.argv) == 3 and sys.argv[1] == "_fetch":
+        sys.exit(fetch_main(sys.argv[2]))
     sys.exit(cli(sys.argv[1:]))

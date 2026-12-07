@@ -119,15 +119,25 @@ Safety choices:
   connecting process's user.
 - Settings and the list are 0600. Cookies, extra headers and passwords given
   for a download are dropped once it finishes, and never reach the bar.
-- Cookies, extra headers and logins stay with the host they were given for:
-  when a link redirects to another host (or from https to http), the daemon
-  follows the redirect itself and hands aria2 the final address without them.
+- Cookies, extra headers and web logins never reach aria2, which would send
+  them on to any host a redirect names. If the server hands out the same file
+  without them, aria2 downloads it without them. If it needs them, the daemon
+  downloads it itself (`dlm.py _fetch`, one connection), following redirects
+  one hop at a time and sending them only to the link's own origin: the same
+  host and port, never from https down to http. Once a redirect leaves that
+  origin, they are dropped for the rest of the download.
 - Addresses, referring pages and the proxy go to yt-dlp through stdin and a
   0600 file, never on a command line other users could read.
 - Names from servers, torrents and pages are cleaned (no folders, control
   characters or direction overrides), so a file can't land outside its
   folder, and an existing file is never overwritten. Opening, showing and
   deleting files only ever touch paths inside the download's own folder.
+- Removing a download with its files deletes only what it wrote: the files
+  its engine reported, each checked to still be the same file (device and
+  inode noted when it finished), and its own partial data (aria2's file while
+  its control file is there, the daemon's `.dlm-part` file, a video's private
+  temporary folder). Nothing is picked by its name, and a torrent's folder
+  goes only once it is empty, so your own files in it stay.
 - The card that asks about a browser download ignores the keyboard for a
   moment after it opens, so typing elsewhere can't start a download.
 - Text from servers and pages is shown as plain text and escaped in
@@ -155,7 +165,9 @@ python3 -B tests/test_dlm.py
 
 They run a real aria2 against a local test server: multi-connection
 downloads, pause and resume, resume after a restart, hostile file names,
-checksums, the free-space check, the browser hand-over, the extension bridge's allowlist, and
+checksums, the free-space check, cookies and logins across redirects
+(including a server that redirects the download but not the look before it),
+removing only a download's own files, the browser hand-over, the extension bridge's allowlist, and
 yt-dlp when it's installed.
 
 ## Remove

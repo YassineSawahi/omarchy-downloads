@@ -8,10 +8,12 @@ The daemon runs with its own config, data, state and runtime folders in a
 temporary directory, so the real list and settings are never touched.
 """
 
+import base64
 import hashlib
 import http.server
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -21,6 +23,7 @@ import threading
 import time
 import types
 import unittest
+import zlib
 
 sys.dont_write_bytecode = True
 ROOT = tempfile.mkdtemp(prefix="dlm-test-")
@@ -38,6 +41,21 @@ import dlm  # noqa: E402
 DL = os.path.join(ROOT, "downloads")
 BIG = os.urandom(6 * 1024 * 1024 + 12345)
 SMALL = b"%PDF-1.4 tiny\n" * 100
+LOGIN = "Basic " + base64.b64encode(b"u:pw").decode()
+
+
+def bencode(x):
+    if isinstance(x, int):
+        return b"i%de" % x
+    if isinstance(x, str):
+        x = x.encode()
+    if isinstance(x, bytes):
+        return b"%d:%s" % (len(x), x)
+    return b"d" + b"".join(bencode(k) + bencode(v) for k, v in sorted(x.items())) + b"e"
+
+
+TORRENT = bencode({"info": {"length": 10, "name": "t.bin", "piece length": 16384,
+                            "pieces": hashlib.sha1(b"0123456789").digest()}})
 
 
 class Server(http.server.BaseHTTPRequestHandler):
@@ -47,6 +65,7 @@ class Server(http.server.BaseHTTPRequestHandler):
     ranges = []
     hits = {}
     cookies = []          # (Host header, Cookie header) for every request
+    log = []              # (path, Host, Cookie, Authorization) for every request
 
 
     def log_message(self, *args):
@@ -56,6 +75,11 @@ class Server(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         Server.hits[path] = Server.hits.get(path, 0) + 1
         Server.cookies.append((self.headers.get("Host", ""), self.headers.get("Cookie", "")))
+        Server.log.append((path, self.headers.get("Host", ""), self.headers.get("Cookie", ""),
+                           self.headers.get("Authorization", "")))
+        path = re.sub(r"^/(p|flip)/", "/", path)
+        if path == "/t.torrent":
+            return TORRENT, "application/x-bittorrent", {}, False
         if path in ("/file.bin", "/again.bin", "/slow.bin") or path.startswith("/b"):
             return BIG, "application/octet-stream", {}, True
         if path == "/cd":
@@ -74,6 +98,24 @@ class Server(http.server.BaseHTTPRequestHandler):
 
     def send_body(self, head_only):
         path = self.path.split("?")[0]
+        if path.startswith(("/p/", "/flip/")):
+            # Only with the cookie or the login. /flip/ shows a HEAD the file,
+            # but sends a GET on to another host: what a probe sees isn't what
+            # the download gets.
+            if "sid=s3cret" not in (self.headers.get("Cookie") or "") \
+                    and self.headers.get("Authorization") != LOGIN:
+                Server.route(self)
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path.startswith("/flip/") and not head_only:
+                Server.route(self)
+                self.send_response(302)
+                self.send_header("Location", "http://localhost:%d/%s" % (self.server.server_address[1], path[6:]))
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
         if path.startswith("/hop/"):
             # Send the client on to another host name for the same server.
             Server.route(self)
@@ -222,8 +264,143 @@ class Helpers(unittest.TestCase):
         own = os.path.join(folder, "mine.bin")
         with open(own, "w") as f:
             f.write("x")
+        # Nothing says the download wrote it: it stays.
         dlm.Daemon.delete_files(fake, {"id": "y", "kind": "file", "dir": folder, "path": own, "name": "mine.bin"})
+        self.assertTrue(os.path.exists(own))
+        dlm.Daemon.delete_files(fake, {"id": "y", "kind": "file", "dir": folder, "path": own, "name": "mine.bin",
+                                       "files": [dlm.stamp(own)]})
         self.assertFalse(os.path.exists(own))
+
+    def test_same_origin(self):
+        yes = [("https://a.com/x", "https://a.com/y"), ("https://a.com/x", "https://A.com:443/y"),
+               ("http://a.com/x", "https://a.com/y"), ("http://a.com:8080/x", "http://a.com:8080/z")]
+        no = [("https://a.com/x", "http://a.com/x"), ("https://a.com/x", "https://b.com/x"),
+              ("https://a.com/x", "https://a.com:8443/x"), ("http://a.com:8080/x", "https://a.com/x"),
+              ("http://a.com/x", "http://a.com.evil/x"), ("https://a.com/x", "ftp://a.com/x"),
+              ("https://a.com/x", "https://a.com:bad/x"), ("", "")]
+        for a, b in yes:
+            self.assertTrue(dlm.same_origin(a, b), (a, b))
+        for a, b in no:
+            self.assertFalse(dlm.same_origin(a, b), (a, b))
+
+    def test_aria2_never_gets_cookies_headers_or_a_web_login(self):
+        fake = types.SimpleNamespace(settings=dict(dlm.DEFAULT_SETTINGS))
+        it = {"id": "a", "gid": "1", "kind": "file", "dir": ROOT, "name": "x.bin", "url": "https://a.com/x.bin",
+              "cookies": "sid=1", "headers": ["X-Token: 2"], "password": "pw",
+              "opts": {"user": "u", "referer": "https://a.com/"}}
+        o = dlm.Daemon.aria2_options(fake, it)
+        self.assertNotIn("header", o)
+        for key in ("http-user", "http-passwd", "ftp-user", "ftp-passwd"):
+            self.assertNotIn(key, o)
+        self.assertEqual(o["referer"], "https://a.com/")
+        it["url"] = "ftp://a.com/x.bin"          # FTP has no redirects: its login stays with aria2
+        o = dlm.Daemon.aria2_options(fake, it)
+        self.assertEqual((o["ftp-user"], o["ftp-passwd"]), ("u", "pw"))
+        self.assertNotIn("header", o)
+
+    def test_remove_deletes_only_what_the_download_wrote(self):
+        folder = os.path.join(ROOT, "owned")
+        shutil.rmtree(folder, ignore_errors=True)
+        os.makedirs(folder)
+
+        def put(*parts):
+            path = os.path.join(folder, *parts)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write("x" * 10)
+            return path
+
+        fake = types.SimpleNamespace(target_path=dlm.Daemon.target_path)
+        # A video: its own file goes, files that only share its name stay.
+        movie, keep1, keep2 = put("Clip [x1].mp4"), put("Clip [x1].en.vtt"), put("Clip [x1].f137.mp4")
+        temp = os.path.join(folder, ".dlm-video-v1")
+        os.makedirs(temp)
+        part = os.path.join(temp, "Clip [x1].f140.m4a.part")
+        open(part, "w").close()
+        dlm.Daemon.delete_files(fake, {"id": "v1", "kind": "video", "dir": folder, "path": movie,
+                                       "name": "Clip [x1].mp4", "files": [dlm.stamp(movie)]})
+        self.assertFalse(os.path.exists(movie))
+        self.assertFalse(os.path.exists(temp))
+        self.assertTrue(os.path.exists(keep1) and os.path.exists(keep2))
+        # A file replaced since it finished isn't the download's any more.
+        mine = put("mine.iso")
+        record = dlm.stamp(mine)
+        os.unlink(mine)
+        put("mine.iso")
+        dlm.Daemon.delete_files(fake, {"id": "f1", "kind": "file", "dir": folder, "path": mine,
+                                       "name": "mine.iso", "status": "done", "total": 10, "files": [record]})
+        self.assertTrue(os.path.exists(mine))
+        # A finished torrent: its files go; a file of yours in its folder stays, and so does the folder.
+        e1, e2, notes = put("Show", "e1.mkv"), put("Show", "s", "e2.mkv"), put("Show", "notes.txt")
+        show = os.path.join(folder, "Show")
+        dlm.Daemon.delete_files(fake, {"id": "t1", "kind": "torrent", "dir": folder, "path": show,
+                                       "name": "Show", "files": [dlm.stamp(e1), dlm.stamp(e2)]})
+        self.assertFalse(os.path.exists(e1) or os.path.exists(e2) or os.path.exists(os.path.join(show, "s")))
+        self.assertTrue(os.path.exists(notes))
+        # An unfinished one (aria2's control file is there): its listed files and the control file go.
+        e3, control = put("Movie", "m.mkv"), put("Movie.aria2")
+        dlm.Daemon.delete_files(fake, {"id": "t2", "kind": "torrent", "dir": folder,
+                                       "path": os.path.join(folder, "Movie"), "name": "Movie",
+                                       "files": [[e3, 0, 0]]})
+        self.assertFalse(os.path.exists(e3) or os.path.exists(control) or os.path.exists(os.path.join(folder, "Movie")))
+        # Fetched here: the part file goes only when this download made it.
+        partial = put("big.bin" + dlm.PART_SUFFIX)
+        item = {"id": "s1", "kind": "file", "dir": folder, "name": "big.bin", "engine": "self", "partMade": False}
+        dlm.Daemon.delete_files(fake, item)
+        self.assertTrue(os.path.exists(partial))
+        item["partMade"] = True
+        dlm.Daemon.delete_files(fake, item)
+        self.assertFalse(os.path.exists(partial))
+        # aria2 still writing: the file and its control file go; with no control file, nothing does.
+        half, ctl = put("half.bin"), put("half.bin.aria2")
+        dlm.Daemon.delete_files(fake, {"id": "a1", "kind": "file", "dir": folder, "path": half, "name": "half.bin"})
+        self.assertFalse(os.path.exists(half) or os.path.exists(ctl))
+        lone = put("lone.bin")
+        dlm.Daemon.delete_files(fake, {"id": "a2", "kind": "file", "dir": folder, "path": lone, "name": "lone.bin"})
+        self.assertTrue(os.path.exists(lone))
+        # Finished before downloads kept a record: only when the size matches.
+        dlm.Daemon.delete_files(fake, {"id": "o1", "kind": "file", "dir": folder, "path": lone,
+                                       "name": "lone.bin", "status": "done", "total": 11})
+        self.assertTrue(os.path.exists(lone))
+        dlm.Daemon.delete_files(fake, {"id": "o1", "kind": "file", "dir": folder, "path": lone,
+                                       "name": "lone.bin", "status": "done", "total": 10})
+        self.assertFalse(os.path.exists(lone))
+
+    def test_begun_by_aria2_stays_with_aria2(self):
+        folder = os.path.join(ROOT, "begun")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "big.iso")
+        it = {"kind": "file", "dir": folder, "path": path, "name": "big.iso"}
+        self.assertFalse(dlm.aria2_started(it))
+        for p in (path, path + ".aria2"):
+            open(p, "w").close()
+        self.assertTrue(dlm.aria2_started(it))
+        self.assertFalse(dlm.aria2_started(dict(it, path=os.path.join(ROOT, "elsewhere.iso"))))
+
+    def test_a_finished_fetch_never_overwrites(self):
+        folder = os.path.join(ROOT, "place")
+        os.makedirs(folder, exist_ok=True)
+        target = os.path.join(folder, "a.tar.gz")
+        with open(target, "w") as f:
+            f.write("yours")
+        part = target + dlm.PART_SUFFIX
+        with open(part, "w") as f:
+            f.write("new")
+        final = dlm.place_file(part, target)
+        self.assertEqual(final, os.path.join(folder, "a.tar.1.gz"))
+        with open(target) as f:
+            self.assertEqual(f.read(), "yours")
+        self.assertFalse(os.path.exists(part))
+
+    def test_checksums(self):
+        path = os.path.join(ROOT, "sum.bin")
+        with open(path, "wb") as f:
+            f.write(SMALL)
+        self.assertTrue(dlm.checksum_ok(path, "sha-256=" + sha(SMALL)))
+        self.assertTrue(dlm.checksum_ok(path, "md5=" + hashlib.md5(SMALL).hexdigest()))
+        self.assertTrue(dlm.checksum_ok(path, "adler32=%08x" % zlib.adler32(SMALL)))
+        self.assertFalse(dlm.checksum_ok(path, "sha-256=" + "0" * 64))
+        self.assertFalse(dlm.checksum_ok(path, "nope=1"))
 
     def test_ytdlp_gets_no_secrets_on_its_command_line(self):
         os.makedirs(dlm.RUNTIME_DIR, mode=0o700, exist_ok=True)
@@ -471,6 +648,57 @@ class Daemon(unittest.TestCase):
         self.assertIn(("127.0.0.1", "sid=s3cret"), sent)
         self.assertTrue(any(h == "localhost" for h, _ in sent), sent)
         self.assertEqual([c for h, c in sent if h == "localhost" and c], [], sent)
+
+    def test_needed_cookies_and_logins_never_leave_their_origin(self):
+        # The file needs the cookie (or login), so the engine fetches it itself.
+        Server.log.clear()
+        iid, = self.call(cmd="add", urls=[self.base + "/p/file.bin"], source="browser", cookies="sid=s3cret")["ids"]
+        it = self.wait(iid, lambda i: i["status"] in ("done", "error"))
+        self.assertEqual(it["status"], "done", it.get("error"))
+        self.assertEqual(file_sha(it["path"]), sha(BIG))
+        self.assertFalse(os.path.exists(it["path"] + dlm.PART_SUFFIX))
+        # /flip/ answers the look before the download with the file, then
+        # sends the download itself to another host: nothing may go along.
+        for creds in ({"cookies": "sid=s3cret"}, {"user": "u", "password": "pw"}):
+            Server.log.clear()
+            iid, = self.call(cmd="add", urls=[self.base + "/flip/noresume.bin"], source="cli", **creds)["ids"]
+            it = self.wait(iid, lambda i: i["status"] in ("done", "error"))
+            self.assertEqual(it["status"], "done", it.get("error"))
+            with open(it["path"], "rb") as f:
+                self.assertEqual(f.read(), SMALL)
+            away = [r for r in Server.log if r[1].startswith("localhost")]
+            self.assertTrue(away, Server.log)
+            self.assertEqual([r for r in away if r[2] or r[3]], [], Server.log)
+            self.assertTrue(any(r[2] or r[3] for r in Server.log if r[1].startswith("127.0.0.1")))
+
+    def test_fetched_here_pauses_and_resumes(self):
+        Server.slow = True
+        Server.ranges.clear()
+        iid, = self.call(cmd="add", urls=[self.base + "/p/slow.bin"], source="cli", cookies="sid=s3cret")["ids"]
+        self.wait(iid, lambda i: i["done"] > 200000)
+        self.call(cmd="pause", ids=[iid])
+        it = self.wait(iid, lambda i: i["status"] == "paused")
+        before = it["done"]
+        time.sleep(1)
+        self.assertEqual(self.item(iid)["done"], before, "a paused download kept going")
+        Server.slow = False
+        self.call(cmd="resume", ids=[iid])
+        it = self.wait(iid, lambda i: i["status"] in ("done", "error"))
+        self.assertEqual(it["status"], "done", it.get("error"))
+        self.assertEqual(file_sha(it["path"]), sha(BIG))
+        self.assertTrue(any(p.startswith("/p/slow.bin") and start > 0 for p, start in Server.ranges), Server.ranges)
+
+    def test_a_torrent_behind_cookies(self):
+        Server.log.clear()
+        iid, = self.call(cmd="add", urls=[self.base + "/p/t.torrent"], source="cli", cookies="sid=s3cret")["ids"]
+        it = self.wait(iid, lambda i: i["gid"] and i["status"] in ("active", "queued", "error"), timeout=20)
+        self.assertNotEqual(it["status"], "error", it.get("error"))
+        asked = [r for r in Server.log if r[0] == "/p/t.torrent"]
+        self.assertTrue(asked)
+        self.assertTrue(all(r[2] == "sid=s3cret" for r in asked), asked)   # aria2 never asked bare
+        # aria2 keeps no copy of it in the download folder.
+        self.assertEqual([f for f in os.listdir(DL) if re.fullmatch(r"[0-9a-f]{40}\.torrent", f)], [])
+        self.call(cmd="remove", ids=[iid])
 
     def test_pause_and_resume(self):
         Server.slow = True
