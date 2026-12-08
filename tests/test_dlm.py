@@ -358,13 +358,21 @@ class Helpers(unittest.TestCase):
         lone = put("lone.bin")
         dlm.Daemon.delete_files(fake, {"id": "a2", "kind": "file", "dir": folder, "path": lone, "name": "lone.bin"})
         self.assertTrue(os.path.exists(lone))
-        # Finished before downloads kept a record: only when the size matches.
-        dlm.Daemon.delete_files(fake, {"id": "o1", "kind": "file", "dir": folder, "path": lone,
-                                       "name": "lone.bin", "status": "done", "total": 11})
+        # Finished before downloads kept a record: kept whatever its size, and named for the user.
+        for total in (11, 10):
+            old = {"id": "o1", "kind": "file", "dir": folder, "path": lone,
+                   "name": "lone.bin", "status": "done", "total": total}
+            dlm.Daemon.delete_files(fake, old)
+            self.assertTrue(os.path.exists(lone))
+            self.assertEqual(dlm.unrecorded(old), lone)
+        old = {"id": "o2", "kind": "video", "dir": folder, "name": "lone.bin", "status": "done"}
+        dlm.Daemon.delete_files(fake, old)
         self.assertTrue(os.path.exists(lone))
-        dlm.Daemon.delete_files(fake, {"id": "o1", "kind": "file", "dir": folder, "path": lone,
-                                       "name": "lone.bin", "status": "done", "total": 10})
-        self.assertFalse(os.path.exists(lone))
+        self.assertEqual(dlm.unrecorded(old), lone)
+        # Downloads with a record, unfinished ones and missing files aren't named.
+        self.assertEqual(dlm.unrecorded(dict(old, files=[])), "")
+        self.assertEqual(dlm.unrecorded(dict(old, status="paused")), "")
+        self.assertEqual(dlm.unrecorded(dict(old, name="gone.bin")), "")
 
     def test_begun_by_aria2_stays_with_aria2(self):
         folder = os.path.join(ROOT, "begun")

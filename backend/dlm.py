@@ -956,11 +956,19 @@ def owned_files(it):
             elif is_file(path + ".aria2"):
                 # Still downloading: aria2's control file says the file is its own.
                 files += [p for p in (path, path + ".aria2") if is_file(p) and p not in files]
-    if tracked is None and kind != "torrent" and it.get("status") == "done" and ours(path) \
-            and is_file(path) and it.get("total", -1) > 0 and os.path.getsize(path) == it["total"] \
-            and path not in files:
-        files.append(path)      # finished before downloads kept a record: its size must match
     return files, folders
+
+
+def unrecorded(it):
+    """The file of a download that finished before downloads kept a record of
+    what it wrote. Nothing proves the file there now is the one it wrote, so
+    removing the download keeps it; this names it so the user can decide."""
+    if it.get("files") is not None or it.get("status") != "done":
+        return ""
+    path = it.get("path") or ""
+    if not path and it.get("name") and it.get("dir"):
+        path = os.path.join(it["dir"], it["name"])
+    return path if is_file(path) else ""
 
 
 def remove_folder(top, whole):
@@ -2334,6 +2342,12 @@ class Daemon:
                 await self.forget_gid(it)
             if delete_files:
                 self.delete_files(it)
+                kept = unrecorded(it)
+                if kept:
+                    asyncio.create_task(self.notify(
+                        "Kept " + os.path.basename(kept),
+                        "This download finished before Downloads kept a record of its files, "
+                        "so it can't tell this file is the one it wrote. Delete it yourself if it is."))
             self.items.pop(it["id"], None)
 
     async def do_move(self, it, where):
